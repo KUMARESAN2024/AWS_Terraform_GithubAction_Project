@@ -1,0 +1,233 @@
+
+name: Terraform AWS Infrastructure Deployment
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: terraform-production
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION }}
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+
+  # Terraform variables
+  TF_VAR_aws_region: ${{ vars.AWS_REGION }}
+  TF_VAR_environment: ${{ vars.ENVIRONMENT }}
+  TF_VAR_project_name: ${{ vars.PROJECT_NAME }}
+  TF_VAR_vpc_cidr: ${{ vars.VPC_CIDR }}
+  TF_VAR_public_subnet_1_cidr: ${{ vars.PUBLIC_SUBNET_1_CIDR }}
+  TF_VAR_public_subnet_2_cidr: ${{ vars.PUBLIC_SUBNET_2_CIDR }}
+  TF_VAR_instance_type: ${{ vars.INSTANCE_TYPE }}
+  TF_VAR_state_bucket_name: ${{ vars.TF_STATE_BUCKET }}
+
+jobs:
+
+  # ==========================================
+  # JOB 1: TERRAFORM PLAN
+  # ==========================================
+
+  terraform-plan:
+    name: Terraform Format, Validate and Plan
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.5"
+
+      # AWS Authentication using IAM Access Keys
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      # Verify AWS Authentication
+      - name: Verify AWS Identity
+        run: aws sts get-caller-identity
+
+      # Terraform Formatting
+      - name: Terraform Format
+        run: terraform fmt -check -recursive
+
+      # Terraform Initialization
+      - name: Terraform Init
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=${{ vars.TF_STATE_KEY }}" \
+            -backend-config="region=${{ vars.AWS_REGION }}" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
+
+      # Terraform Validation
+      - name: Terraform Validate
+        run: terraform validate
+
+      # Terraform Plan
+      - name: Terraform Plan
+        run: terraform plan -input=false -out=tfplan
+
+      # Generate Terraform Plan Report
+      - name: Generate Terraform Plan Report
+        run: terraform show -no-color tfplan > tfplan.txt
+
+      # Upload Terraform Plan Artifact
+      - name: Upload Terraform Plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-plan
+          path: |
+            tfplan
+            tfplan.txt
+          retention-days: 1
+
+  # ==========================================
+  # JOB 2: APPROVAL AND TERRAFORM APPLY
+  # ==========================================
+
+  terraform-apply:
+    name: Approval and Terraform Apply
+    needs: terraform-plan
+    runs-on: ubuntu-latest
+
+    # Manual approval before deployment
+    environment: production
+
+    permissions:
+      contents: read
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.5"
+
+      # AWS Authentication using IAM Access Keys
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      # Verify AWS Authentication
+      - name: Verify AWS Identity
+        run: aws sts get-caller-identity
+
+      # Download Approved Terraform Plan
+      - name: Download Terraform Plan
+        uses: actions/download-artifact@v4
+        with:
+          name: terraform-plan
+          path: .
+
+      # Terraform Initialization
+      - name: Terraform Init
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=${{ vars.TF_STATE_KEY }}" \
+            -backend-config="region=${{ vars.AWS_REGION }}" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
+
+      # Terraform Apply
+      - name: Terraform Apply
+        run: terraform apply -input=false tfplan
+
+      # Terraform Outputs
+      - name: Terraform Outputs
+        run: |
+          echo "========== TERRAFORM OUTPUTS =========="
+          terraform output
+
+          echo "========== APPLICATION URL =========="
+          terraform output -raw application_url
+
+      # Infrastructure Validation
+      - name: Validate Infrastructure
+        run: |
+          set -euo pipefail
+
+          echo "Checking EC2 instance..."
+
+          INSTANCE_ID=$(terraform output -raw ec2_instance_id)
+
+          INSTANCE_STATE=$(aws ec2 describe-instances \
+            --instance-ids "$INSTANCE_ID" \
+            --query 'Reservations[0].Instances[0].State.Name' \
+            --output text)
+
+          echo "EC2 State: $INSTANCE_STATE"
+
+          if [ "$INSTANCE_STATE" != "running" ]; then
+            echo "EC2 instance is not running"
+            exit 1
+          fi
+
+          echo "Checking Elastic IP..."
+
+          EIP=$(terraform output -raw elastic_ip)
+
+          aws ec2 describe-addresses \
+            --public-ips "$EIP"
+
+          echo "Checking S3 bucket..."
+
+          BUCKET=$(terraform output -raw s3_bucket_name)
+
+          aws s3api head-bucket \
+            --bucket "$BUCKET"
+
+          echo "Checking web server..."
+
+          URL=$(terraform output -raw application_url)
+
+          for attempt in {1..18}; do
+
+            if curl --fail --silent \
+              --max-time 10 "$URL" > /dev/null; then
+
+              echo "Website is accessible: $URL"
+              exit 0
+
+            fi
+
+            echo "Waiting for Nginx... attempt $attempt"
+            sleep 10
+
+          done
+
+          echo "Website validation failed"
+          exit 1
