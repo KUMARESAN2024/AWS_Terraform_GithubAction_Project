@@ -1,6 +1,6 @@
 # AWS Infrastructure Automation with Terraform and GitHub Actions
 
-> **Project 03 | Infrastructure as Code | AWS | CI/CD**
+> **Infrastructure as Code | AWS | CI/CD**
 
 ## 📌 About the Project
 
